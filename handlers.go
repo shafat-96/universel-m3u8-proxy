@@ -10,12 +10,20 @@ import (
 	"time"
 )
 
+// maxPlaylistBytes caps how much of an upstream body we buffer when rewriting a
+// playlist. Playlists are tiny; this stops a huge or never-ending upstream from
+// being read fully into memory (which caused multi-GB growth and OOM kills).
+const maxPlaylistBytes = 8 << 20 // 8 MiB
+
 var sharedClient = &http.Client{
 	Transport: &http.Transport{
-		DisableKeepAlives:   false,
-		MaxIdleConns:        2000,
-		MaxIdleConnsPerHost: 500,
-		IdleConnTimeout:     90 * time.Second,
+		DisableKeepAlives:     false,
+		MaxIdleConns:          2000,
+		MaxIdleConnsPerHost:   500,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ExpectContinueTimeout: 2 * time.Second,
 	},
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
@@ -100,7 +108,7 @@ func m3u8ProxyHandler(w http.ResponseWriter, r *http.Request) {
 
 	requestHeaders := generateRequestHeaders(targetURL, parsedHeaders)
 
-	req, err := http.NewRequest("GET", targetURL, nil)
+	req, err := http.NewRequestWithContext(r.Context(), "GET", targetURL, nil)
 	if err != nil {
 		sendError(w, "Failed to create request", err.Error())
 		return
@@ -117,9 +125,13 @@ func m3u8ProxyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPlaylistBytes+1))
 	if err != nil {
 		sendError(w, "Failed to read m3u8 content", err.Error())
+		return
+	}
+	if int64(len(body)) > maxPlaylistBytes {
+		sendError(w, "m3u8 content exceeds size limit", maxPlaylistBytes)
 		return
 	}
 
@@ -135,6 +147,9 @@ func m3u8ProxyHandler(w http.ResponseWriter, r *http.Request) {
 	// Encode headers for URL parameters
 	headersJSON, _ := json.Marshal(requestHeaders)
 	encodedHeaders := url.QueryEscape(string(headersJSON))
+
+	// Detect master playlist once (was recomputed per line below -> O(n^2) CPU).
+	isMasterPlaylist := strings.Contains(m3u8Content, "#EXT-X-STREAM-INF")
 
 	for _, line := range lines {
 		trimmedLine := strings.TrimSpace(line)
@@ -158,10 +173,6 @@ func m3u8ProxyHandler(w http.ResponseWriter, r *http.Request) {
 		} else if trimmedLine != "" {
 			resolvedURL := resolveURL(trimmedLine, targetURL)
 			var newURL string
-			// ✅ FIXED: Detect M3U8 by checking if it's a variant/master playlist
-			// Check if this is a master playlist (contains #EXT-X-STREAM-INF)
-			isMasterPlaylist := strings.Contains(m3u8Content, "#EXT-X-STREAM-INF")
-
 			if isMasterPlaylist || isM3U8URL(resolvedURL) {
 				// This is likely another M3U8 playlist (variant stream)
 				newURL = fmt.Sprintf("%s/proxy?url=%s&headers=%s",
@@ -197,7 +208,7 @@ func tsProxyHandler(w http.ResponseWriter, r *http.Request) {
 
 	requestHeaders := generateRequestHeaders(targetURL, parsedHeaders)
 
-	req, err := http.NewRequest("GET", targetURL, nil)
+	req, err := http.NewRequestWithContext(r.Context(), "GET", targetURL, nil)
 	if err != nil {
 		sendError(w, "Failed to create request", err.Error())
 		return
@@ -255,7 +266,7 @@ func mp4ProxyHandler(w http.ResponseWriter, r *http.Request) {
 
 	requestHeaders := generateRequestHeaders(targetURL, parsedHeaders)
 
-	req, err := http.NewRequest("GET", targetURL, nil)
+	req, err := http.NewRequestWithContext(r.Context(), "GET", targetURL, nil)
 	if err != nil {
 		sendError(w, "Failed to create request", err.Error())
 		return
@@ -337,7 +348,7 @@ func fetchHandler(w http.ResponseWriter, r *http.Request) {
 	// Generate headers tailored to the target domain, allowing overrides
 	requestHeaders := generateRequestHeaders(targetURL, parsedHeaders)
 
-	req, err := http.NewRequest("GET", targetURL, nil)
+	req, err := http.NewRequestWithContext(r.Context(), "GET", targetURL, nil)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
@@ -437,7 +448,7 @@ func ghostProxyHandler(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
-	req, err := http.NewRequest("GET", targetURL, nil)
+	req, err := http.NewRequestWithContext(r.Context(), "GET", targetURL, nil)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
@@ -481,9 +492,13 @@ func ghostProxyHandler(w http.ResponseWriter, r *http.Request) {
 
 	if isM3U8 {
 		// Read and process M3U8 content
-		body, err := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxPlaylistBytes+1))
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if int64(len(body)) > maxPlaylistBytes {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			return
 		}
 
@@ -500,6 +515,9 @@ func ghostProxyHandler(w http.ResponseWriter, r *http.Request) {
 		headersJSON, _ := json.Marshal(requestHeaders)
 		encodedHeaders := url.QueryEscape(string(headersJSON))
 		encodedProxy := url.QueryEscape(proxyURL)
+
+		// Detect master playlist once (was recomputed per line below -> O(n^2) CPU).
+		isMasterPlaylist := strings.Contains(m3u8Content, "#EXT-X-STREAM-INF")
 
 		for _, line := range lines {
 			trimmedLine := strings.TrimSpace(line)
@@ -524,10 +542,6 @@ func ghostProxyHandler(w http.ResponseWriter, r *http.Request) {
 			} else if trimmedLine != "" {
 				resolvedURL := resolveURL(trimmedLine, targetURL)
 				var newURL string
-				// ✅ FIXED: Detect M3U8 by checking if it's a variant/master playlist
-				// Check if this is a master playlist (contains #EXT-X-STREAM-INF)
-				isMasterPlaylist := strings.Contains(m3u8Content, "#EXT-X-STREAM-INF")
-
 				if isMasterPlaylist || isM3U8URL(resolvedURL) {
 					// This is likely another M3U8 playlist (variant stream)
 					newURL = fmt.Sprintf("%s/ghost-proxy?url=%s&proxy=%s&headers=%s",

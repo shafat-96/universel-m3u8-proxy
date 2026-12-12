@@ -38,7 +38,7 @@ func pathProxyHandler(w http.ResponseWriter, r *http.Request) {
 
 	requestHeaders := generateRequestHeaders(targetURL, parsedHeaders)
 
-	req, err := http.NewRequest("GET", targetURL, nil)
+	req, err := http.NewRequestWithContext(r.Context(), "GET", targetURL, nil)
 	if err != nil {
 		sendError(w, "Failed to create request", err.Error())
 		return
@@ -61,9 +61,13 @@ func pathProxyHandler(w http.ResponseWriter, r *http.Request) {
 
 	if isM3U8 {
 		// M3U8: Read all, process URLs, then send
-		body, err := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxPlaylistBytes+1))
 		if err != nil {
 			sendError(w, "Failed to read content", err.Error())
+			return
+		}
+		if int64(len(body)) > maxPlaylistBytes {
+			sendError(w, "content exceeds size limit", maxPlaylistBytes)
 			return
 		}
 		content := string(body)
